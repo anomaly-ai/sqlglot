@@ -12,7 +12,7 @@ from sqlglot.helper import ensure_collection, find_new_name, seq_get
 
 logger = logging.getLogger("sqlglot")
 
-TRAVERSABLES = (exp.Query, exp.DDL, exp.DML)
+TRAVERSABLES = (exp.Query, exp.DDL, exp.DML, exp.Pivot)
 
 
 class ScopeType(Enum):
@@ -161,7 +161,7 @@ class Scope:
                 self._ctes.append(node)
             elif _is_derived_table(node) and _is_from_or_join(node):
                 self._derived_tables.append(node)
-            elif isinstance(node, exp.UNWRAPPED_QUERIES) and not _is_from_or_join(node):
+            elif _is_unwrapped_query(node) and not _is_from_or_join(node):
                 self._subqueries.append(node)
             elif isinstance(node, exp.TableColumn):
                 self._table_columns.append(node)
@@ -370,12 +370,11 @@ class Scope:
             for table in self.tables:
                 self._references.append((table.alias_or_name, table))
             for expression in itertools.chain(self.derived_tables, self.udtfs):
-                self._references.append(
-                    (
-                        _get_source_alias(expression),
-                        expression if expression.args.get("pivots") else expression.unnest(),
-                    )
-                )
+                node = expression.unnest()
+                if expression.args.get("pivots") or _is_pivot_statement(node):
+                    node = expression
+
+                self._references.append((_get_source_alias(expression), node))
 
         return self._references
 
@@ -619,6 +618,8 @@ def _traverse_scope(scope):
             yield from _traverse_subqueries(scope)
     elif isinstance(expression, exp.Table):
         yield from _traverse_tables(scope)
+    elif _is_pivot_statement(expression):
+        yield from _traverse_select(scope)
     elif isinstance(expression, exp.UDTF):
         yield from _traverse_udtfs(scope)
     elif isinstance(expression, exp.DDL):
@@ -724,21 +725,39 @@ def _is_derived_table(expression: exp.Subquery) -> bool:
     under the Subquery, so that's one exception to this rule.
     """
     return isinstance(expression, exp.Subquery) and bool(
-        expression.alias or isinstance(expression.this, exp.UNWRAPPED_QUERIES)
+        expression.alias or _is_unwrapped_query(expression.this)
     )
+
+
+def _is_pivot_statement(expression: exp.Expression) -> bool:
+    """
+    Determine if `expression` is a PIVOT / UNPIVOT statement, e.g. DuckDB's PIVOT t ON c USING
+    SUM(x), which selects from its source relation like a SELECT would.
+    """
+    return type(expression) is exp.Pivot and expression.this is not None
+
+
+def _is_unwrapped_query(expression: exp.Expression) -> bool:
+    return isinstance(expression, exp.UNWRAPPED_QUERIES) or _is_pivot_statement(expression)
 
 
 def _is_from_or_join(expression: exp.Expression) -> bool:
     """
-    Determine if `expression` is the FROM or JOIN clause of a SELECT statement.
+    Determine if `expression` is the FROM or JOIN clause of a SELECT statement, or the source
+    relation of a PIVOT / UNPIVOT statement.
     """
     parent = expression.parent
 
     # Subqueries can be arbitrarily nested
     while isinstance(parent, exp.Subquery):
+        expression = parent
         parent = parent.parent
 
-    return isinstance(parent, (exp.From, exp.Join))
+    return isinstance(parent, (exp.From, exp.Join)) or _is_pivot_source(expression)
+
+
+def _is_pivot_source(expression: exp.Expression) -> bool:
+    return expression.arg_key == "this" and _is_pivot_statement(expression.parent)
 
 
 def _traverse_tables(scope):
@@ -755,6 +774,8 @@ def _traverse_tables(scope):
 
     if isinstance(scope.expression, exp.Table):
         expressions.append(scope.expression)
+    elif _is_pivot_statement(scope.expression):
+        expressions.append(scope.expression.this)
 
     expressions.extend(scope.expression.args.get("laterals") or [])
 
@@ -896,9 +917,12 @@ def walk_in_scope(expression, bfs=True, prune=None):
 
         if (
             isinstance(node, exp.CTE)
-            or (isinstance(node.parent, (exp.From, exp.Join)) and _is_derived_table(node))
+            or (
+                (isinstance(node.parent, (exp.From, exp.Join)) or _is_pivot_source(node))
+                and _is_derived_table(node)
+            )
             or (isinstance(node.parent, exp.UDTF) and isinstance(node, exp.Query))
-            or isinstance(node, exp.UNWRAPPED_QUERIES)
+            or _is_unwrapped_query(node)
         ):
             crossed_scope_boundary = True
 

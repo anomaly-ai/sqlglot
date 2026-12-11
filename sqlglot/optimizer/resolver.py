@@ -170,6 +170,10 @@ class Resolver:
                             columns.append(k.name)
             elif isinstance(source, Scope) and isinstance(source.expression, exp.SetOperation):
                 columns = self.get_source_columns_from_set_op(source.expression)
+            elif isinstance(source, Scope) and isinstance(source.expression, exp.Pivot):
+                # The output columns of a PIVOT / UNPIVOT statement, e.g. PIVOT t ON c USING
+                # SUM(x), depend on the data, so they're unknown like a table without a schema
+                columns = []
 
             else:
                 select = seq_get(source.expression.selects, 0)

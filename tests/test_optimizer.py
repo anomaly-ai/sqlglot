@@ -13,6 +13,7 @@ from sqlglot.optimizer.annotate_types import annotate_types
 from sqlglot.optimizer.normalize import normalization_distance
 from sqlglot.optimizer.scope import build_scope, traverse_scope, walk_in_scope
 from sqlglot.schema import MappingSchema
+from sqlglot.optimizer.resolver import Resolver
 from tests.helpers import (
     TPCDS_SCHEMA,
     TPCH_SCHEMA,
@@ -942,6 +943,58 @@ SELECT :with_,WITH :expressions,CTE :this,UNION :this,SELECT :expressions,1,:exp
             ).sql(),
             'SELECT * FROM "bar"',
         )
+
+    def test_duckdb_pivot_scopes(self):
+        cases = [
+            ("PIVOT sales ON category USING SUM(amount)", {"sales"}),
+            (
+                "WITH f AS (SELECT * FROM sales) PIVOT f ON category USING SUM(amount)",
+                {"sales"},
+            ),
+            (
+                "WITH f AS (SELECT * FROM sales) "
+                "SELECT * FROM (PIVOT f ON category USING SUM(amount)) AS p",
+                {"sales"},
+            ),
+            (
+                "WITH u AS (UNPIVOT sales ON q1, q2 INTO NAME k VALUE v), "
+                "p AS (PIVOT u ON k USING SUM(v)) SELECT * FROM p",
+                {"sales"},
+            ),
+            (
+                "WITH sales AS (SELECT * FROM secret) PIVOT sales ON category USING SUM(amount)",
+                {"secret"},
+            ),
+            (
+                "SELECT * FROM (UNPIVOT "
+                "(SELECT * FROM sales, LATERAL read_parquet('/tmp/data.parquet')) "
+                "ON q1 INTO NAME k VALUE v)",
+                {"sales", "READ_PARQUET('/tmp/data.parquet')"},
+            ),
+        ]
+        for sql, expected in cases:
+            with self.subTest(sql=sql):
+                expression = parse_one(sql, dialect="duckdb")
+                scope = build_scope(expression)
+                self.assertIsNotNone(scope)
+                sources = set()
+                for child in scope.traverse():
+                    if isinstance(child.expression, exp.Lateral):
+                        sources.add(child.expression.this.sql(dialect="duckdb"))
+                    # Resolve the references too: nested statement pivots are query boundaries.
+                    for _, source in child.selected_sources.values():
+                        if isinstance(source, exp.Table):
+                            sources.add(source.this.sql(dialect="duckdb"))
+                self.assertEqual(sources, expected)
+
+    def test_duckdb_pivot_output_columns(self):
+        scope = build_scope(
+            parse_one(
+                "SELECT * FROM (PIVOT sales ON category USING SUM(amount)) AS p",
+                dialect="duckdb",
+            )
+        )
+        self.assertEqual(Resolver(scope, MappingSchema()).get_source_columns("p"), [])
 
     def test_scope(self):
         ast = parse_one("SELECT IF(a IN UNNEST(b), 1, 0) AS c FROM t", dialect="bigquery")
